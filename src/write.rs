@@ -44,8 +44,9 @@ where
     S: BuildHasher,
 {
     core: Arc<Core<K, V, S>>,
-    operations: UnsafeCell<Vec<Operation<K, V>>>,
+    operations: UnsafeCell<OperationLog<K, V>>,
     uid: WriterUid,
+    same_hasher: bool,
 }
 
 unsafe impl<K, V, S> Send for WriteHandle<K, V, S>
@@ -61,11 +62,12 @@ where
     K: Hash + Eq,
     S: BuildHasher,
 {
-    pub(crate) unsafe fn new(core: Arc<Core<K, V, S>>) -> Self {
+    pub(crate) unsafe fn new(core: Arc<Core<K, V, S>>, same_hasher: bool) -> Self {
         Self {
             core,
-            operations: UnsafeCell::new(Vec::new()),
+            operations: UnsafeCell::new(OperationLog::new()),
             uid: WriterUid::next(),
+            same_hasher,
         }
     }
 
@@ -127,11 +129,14 @@ where
     pub fn guard(&mut self) -> View<WriteGuard<'_, K, V, S>> {
         self.synchronize();
         let map = self.core.writer_map();
+        let same_hasher = self.same_hasher;
         map.with_mut(|map_ptr| {
             self.operations.with_mut(|ops_ptr| {
                 let operations = unsafe { &mut *ops_ptr };
-                unsafe { Self::flush_operations(operations, &mut *map_ptr) };
-                operations.shrink_to(64);
+                if !operations.ops.is_empty() {
+                    unsafe { Self::flush_operations(operations, &mut *map_ptr, same_hasher) };
+                    operations.ops.shrink_to(64);
+                }
             });
         });
 
@@ -218,38 +223,94 @@ where
     }
 
     #[inline]
-    unsafe fn flush_operations(operations: &mut Vec<Operation<K, V>>, map: &mut Map<K, V, S>) {
+    unsafe fn flush_operations(
+        log: &mut OperationLog<K, V>,
+        map: &mut Map<K, V, S>,
+        same_hasher: bool,
+    ) {
         // We do unchecked ops in here since this function benches pretty hot when doing a lot
         // of writing
+        if log.peak_delta > 0 {
+            map.reserve(log.peak_delta);
+        }
+        log.delta = 0;
+        log.peak_delta = 0;
 
-        for Operation {
-            raw: mut operation,
-            leaky,
-        } in operations.drain(..)
-        {
-            match operation {
-                RawOperation::InsertUnique(key, value) => {
-                    unsafe { map.insert_unique_unchecked(key, value) };
-                }
-                RawOperation::Replace(ref key, value) => {
-                    let slot =
-                        unsafe { map.get_mut(BorrowHelper::new_ref(key)).unwrap_unchecked() };
-                    if !leaky {
-                        unsafe { Alias::drop(slot) };
+        if same_hasher {
+            for Operation {
+                raw: mut operation,
+                hash,
+                leaky,
+            } in log.ops.drain(..)
+            {
+                match operation {
+                    RawOperation::InsertUnique(key, value) => {
+                        match map.raw_entry_mut().from_hash(hash, |_| false) {
+                            RawEntryMut::Vacant(entry) => {
+                                entry.insert_hashed_nocheck(hash, key, value);
+                            }
+                            RawEntryMut::Occupied(_) => unsafe {
+                                std::hint::unreachable_unchecked()
+                            },
+                        }
                     }
-                    *slot = value;
-                }
-                RawOperation::Remove(ref key) => {
-                    let (mut k, mut v) = unsafe {
-                        map.remove_entry(BorrowHelper::new_ref(key))
-                            .unwrap_unchecked()
-                    };
-                    unsafe { Alias::drop(&mut k) };
-                    if !leaky {
-                        unsafe { Alias::drop(&mut v) };
+                    RawOperation::Replace(ref key, value) => {
+                        let slot = match map.raw_entry_mut().from_hash(hash, |k| **k == *key) {
+                            RawEntryMut::Occupied(entry) => entry.into_mut(),
+                            RawEntryMut::Vacant(_) => unsafe { std::hint::unreachable_unchecked() },
+                        };
+                        if !leaky {
+                            unsafe { Alias::drop(slot) };
+                        }
+                        *slot = value;
                     }
+                    RawOperation::Remove(ref key) => {
+                        let (mut k, mut v) = match map
+                            .raw_entry_mut()
+                            .from_hash(hash, |k| **k == *key)
+                        {
+                            RawEntryMut::Occupied(entry) => entry.remove_entry(),
+                            RawEntryMut::Vacant(_) => unsafe { std::hint::unreachable_unchecked() },
+                        };
+                        unsafe { Alias::drop(&mut k) };
+                        if !leaky {
+                            unsafe { Alias::drop(&mut v) };
+                        }
+                    }
+                    RawOperation::Drop(ref mut value) => unsafe { Alias::drop(value) },
                 }
-                RawOperation::Drop(ref mut value) => unsafe { Alias::drop(value) },
+            }
+        } else {
+            for Operation {
+                raw: mut operation,
+                leaky,
+                ..
+            } in log.ops.drain(..)
+            {
+                match operation {
+                    RawOperation::InsertUnique(key, value) => {
+                        unsafe { map.insert_unique_unchecked(key, value) };
+                    }
+                    RawOperation::Replace(ref key, value) => {
+                        let slot =
+                            unsafe { map.get_mut(BorrowHelper::new_ref(key)).unwrap_unchecked() };
+                        if !leaky {
+                            unsafe { Alias::drop(slot) };
+                        }
+                        *slot = value;
+                    }
+                    RawOperation::Remove(ref key) => {
+                        let (mut k, mut v) = unsafe {
+                            map.remove_entry(BorrowHelper::new_ref(key))
+                                .unwrap_unchecked()
+                        };
+                        unsafe { Alias::drop(&mut k) };
+                        if !leaky {
+                            unsafe { Alias::drop(&mut v) };
+                        }
+                    }
+                    RawOperation::Drop(ref mut value) => unsafe { Alias::drop(value) },
+                }
             }
         }
     }
@@ -263,9 +324,13 @@ where
     fn drop(&mut self) {
         self.synchronize();
         let map = self.core.writer_map();
+        let same_hasher = self.same_hasher;
         map.with_mut(|map_ptr| {
             self.operations.with_mut(|ops_ptr| unsafe {
-                Self::flush_operations(&mut *ops_ptr, &mut *map_ptr)
+                let operations = &mut *ops_ptr;
+                if !operations.ops.is_empty() {
+                    Self::flush_operations(operations, &mut *map_ptr, same_hasher);
+                }
             });
         });
     }
@@ -306,7 +371,7 @@ where
     #[inline]
     fn with_map_mut<'write, F, R>(&'write mut self, op: F) -> R
     where
-        F: FnOnce(&'write mut Map<K, V, S>, &'write mut Vec<Operation<K, V>>) -> R,
+        F: FnOnce(&'write mut Map<K, V, S>, &'write mut OperationLog<K, V>) -> R,
     {
         self.map.with_mut(|map_ptr| {
             self.handle
@@ -323,16 +388,22 @@ where
         let value = Alias::new(value);
 
         let evicted = self.with_map_mut(|map, operations| {
-            match map.raw_entry_mut().from_key(BorrowHelper::new_ref(&key)) {
+            let hash = map.hasher().hash_one(BorrowHelper::new_ref(&key));
+            match map.raw_entry_mut().from_hash(hash, |k| **k == key) {
                 RawEntryMut::Vacant(entry) => {
                     let key = Alias::new(key);
-                    entry.insert(unsafe { Alias::copy(&key) }, unsafe { Alias::copy(&value) });
-                    operations.push(Operation::new(RawOperation::InsertUnique(key, value)));
+                    entry.insert_hashed_nocheck(hash, unsafe { Alias::copy(&key) }, unsafe {
+                        Alias::copy(&value)
+                    });
+                    operations
+                        .push_insert(Operation::new(hash, RawOperation::InsertUnique(key, value)));
                     None
                 }
                 RawEntryMut::Occupied(mut entry) => {
                     let old = mem::replace(entry.get_mut(), unsafe { Alias::copy(&value) });
-                    operations.push(Operation::new(RawOperation::Replace(key, value)));
+                    operations
+                        .ops
+                        .push(Operation::new(hash, RawOperation::Replace(key, value)));
                     Some(old)
                 }
             }
@@ -347,20 +418,21 @@ where
         F: FnOnce(&V) -> V,
         'guard: 'ret,
     {
-        let evicted =
-            self.with_map_mut(
-                |map, operations| match map.get_mut(BorrowHelper::new_ref(&key)) {
-                    Some(value) => {
-                        let new_value = Alias::new(op(&**value));
-                        operations.push(Operation::new(RawOperation::Replace(key, unsafe {
-                            Alias::copy(&new_value)
-                        })));
-                        let old_value = mem::replace(value, new_value);
-                        Some(old_value)
-                    }
-                    None => None,
-                },
-            );
+        let evicted = self.with_map_mut(|map, operations| {
+            let hash = map.hasher().hash_one(BorrowHelper::new_ref(&key));
+            match map.raw_entry_mut().from_hash(hash, |k| **k == key) {
+                RawEntryMut::Occupied(mut entry) => {
+                    let new_value = Alias::new(op(&**entry.get()));
+                    operations.ops.push(Operation::new(
+                        hash,
+                        RawOperation::Replace(key, unsafe { Alias::copy(&new_value) }),
+                    ));
+                    let old_value = mem::replace(entry.get_mut(), new_value);
+                    Some(old_value)
+                }
+                RawEntryMut::Vacant(_) => None,
+            }
+        });
 
         evicted.map(|value| unsafe { Evicted::new(self, value) })
     }
@@ -371,13 +443,15 @@ where
         'guard: 'ret,
     {
         let evicted = self.with_map_mut(|map, operations| {
-            let removed = map.remove(BorrowHelper::new_ref(&key));
-
-            if removed.is_some() {
-                operations.push(Operation::new(RawOperation::Remove(key)));
+            let hash = map.hasher().hash_one(BorrowHelper::new_ref(&key));
+            match map.raw_entry_mut().from_hash(hash, |k| **k == key) {
+                RawEntryMut::Occupied(entry) => {
+                    let (_, removed) = entry.remove_entry();
+                    operations.push_remove(Operation::new(hash, RawOperation::Remove(key)));
+                    Some(removed)
+                }
+                RawEntryMut::Vacant(_) => None,
             }
-
-            removed
         });
 
         evicted.map(|value| unsafe { Evicted::new(self, value) })
@@ -390,9 +464,10 @@ where
             "{LEAKED_VALUE_MISMATCH}"
         );
         self.handle.operations.with_mut(|ops_ptr| {
-            unsafe { &mut *ops_ptr }.push(Operation::new(RawOperation::Drop(Leaked::into_inner(
-                leaked,
-            ))));
+            unsafe { &mut *ops_ptr }.ops.push(Operation::new(
+                0,
+                RawOperation::Drop(Leaked::into_inner(leaked)),
+            ));
         });
     }
 
@@ -409,19 +484,62 @@ where
     S: BuildHasher,
 {
     fn drop(&mut self) {
-        unsafe { self.handle.core.publish() };
+        let has_ops = self
+            .handle
+            .operations
+            .with(|ops_ptr| !unsafe { &*ops_ptr }.ops.is_empty());
+        if has_ops {
+            unsafe { self.handle.core.publish() };
+        }
+    }
+}
+
+struct OperationLog<K, V> {
+    ops: Vec<Operation<K, V>>,
+    delta: isize,
+    peak_delta: usize,
+}
+
+impl<K, V> OperationLog<K, V> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            ops: Vec::new(),
+            delta: 0,
+            peak_delta: 0,
+        }
+    }
+
+    #[inline]
+    fn push_insert(&mut self, op: Operation<K, V>) {
+        self.ops.push(op);
+        self.delta += 1;
+        if self.delta > self.peak_delta as isize {
+            self.peak_delta = self.delta as usize;
+        }
+    }
+
+    #[inline]
+    fn push_remove(&mut self, op: Operation<K, V>) {
+        self.ops.push(op);
+        self.delta -= 1;
     }
 }
 
 struct Operation<K, V> {
     raw: RawOperation<K, V>,
+    hash: u64,
     leaky: bool,
 }
 
 impl<K, V> Operation<K, V> {
     #[inline]
-    fn new(raw: RawOperation<K, V>) -> Self {
-        Self { raw, leaky: false }
+    fn new(hash: u64, raw: RawOperation<K, V>) -> Self {
+        Self {
+            raw,
+            hash,
+            leaky: false,
+        }
     }
 
     #[inline]
@@ -476,7 +594,7 @@ enum RawOperation<K, V> {
 /// [`leak`](crate::Evicted::leak) and [`Leaked`](crate::Leaked) for more information.
 pub struct Evicted<'a, K, V> {
     leaked: Leaked<V>,
-    operations: &'a UnsafeCell<Vec<Operation<K, V>>>,
+    operations: &'a UnsafeCell<OperationLog<K, V>>,
     operation: usize,
 }
 
@@ -488,7 +606,7 @@ impl<'a, K, V> Evicted<'a, K, V> {
         S: BuildHasher,
     {
         let operations = &guard.handle.operations;
-        let operation = operations.with(|ops_ptr| unsafe { &*ops_ptr }.len() - 1);
+        let operation = operations.with(|ops_ptr| unsafe { &*ops_ptr }.ops.len() - 1);
 
         Self {
             leaked: Leaked {
@@ -537,7 +655,7 @@ impl<'a, K, V> Evicted<'a, K, V> {
     /// ```
     pub fn leak(evicted: Self) -> Leaked<V> {
         evicted.operations.with_mut(|ptr| {
-            unsafe { (&mut (*ptr)).get_unchecked_mut(evicted.operation) }.make_leaky()
+            unsafe { (&mut (*ptr)).ops.get_unchecked_mut(evicted.operation) }.make_leaky()
         });
 
         evicted.leaked

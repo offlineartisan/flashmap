@@ -286,3 +286,37 @@ fn invalid_lazy_drop() {
     w2.guard().drop_lazily(leaked);
     drop(guard);
 }
+
+#[test]
+fn test_hasher_generator_and_noop_guard() {
+    use std::collections::hash_map::RandomState;
+
+    // Exercise the non-shared hasher path (each map gets an independently seeded RandomState).
+    let (mut write, read) = unsafe {
+        flashmap::Builder::new()
+            .with_hasher_generator(RandomState::new)
+            .build::<u32, u32>()
+    };
+
+    // Empty write guard should not disturb state.
+    assert!(write.guard().is_empty());
+
+    {
+        let mut guard = write.guard();
+        for i in 0..128 {
+            assert!(guard.insert(i, i * 10).is_none());
+        }
+        assert_eq!(*guard.replace(10, |v| v + 1).unwrap(), 100);
+        assert_eq!(*guard.remove(20).unwrap(), 200);
+    }
+
+    // Flush into second map and verify via read guard and second write guard.
+    assert_eq!(read.guard().get(&10), Some(&101));
+    assert_eq!(read.guard().get(&20), None);
+    assert_eq!(read.guard().len(), 127);
+
+    // Trigger flush into second map, then verify no-op guard preserves both maps.
+    assert_eq!(write.guard().get(&10), Some(&101));
+    assert_eq!(read.guard().get(&10), Some(&101));
+    assert_eq!(write.guard().get(&20), None);
+}
