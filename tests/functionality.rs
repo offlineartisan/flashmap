@@ -320,3 +320,42 @@ fn test_hasher_generator_and_noop_guard() {
     assert_eq!(read.guard().get(&10), Some(&101));
     assert_eq!(write.guard().get(&20), None);
 }
+
+#[test]
+fn replay_with_a_differently_seeded_clone() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{BuildHasher, Hasher};
+
+    struct Seeded(u64);
+
+    impl Clone for Seeded {
+        fn clone(&self) -> Self {
+            Self(self.0.wrapping_add(1))
+        }
+    }
+
+    impl BuildHasher for Seeded {
+        type Hasher = DefaultHasher;
+
+        fn build_hasher(&self) -> Self::Hasher {
+            let mut hasher = DefaultHasher::new();
+            hasher.write_u64(self.0);
+            hasher
+        }
+    }
+
+    // SAFETY: Each builder produces deterministic hashes for its own seed.
+    let (mut write, read) = unsafe { flashmap::with_hasher::<u32, u32, _>(Seeded(42)) };
+    {
+        let mut guard = write.guard();
+        for key in 0..32 {
+            guard.insert(key, key + 1);
+        }
+    }
+
+    let guard = write.guard();
+    for key in 0..32 {
+        assert_eq!(read.guard().get(&key), Some(&(key + 1)));
+        assert_eq!(guard.get(&key), Some(&(key + 1)));
+    }
+}

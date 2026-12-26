@@ -208,7 +208,8 @@ impl<S> HasherGen<S> {
                 let (h1, h2) = make_both();
                 (h1, h2, true)
             }
-            Self::Clone(hasher, clone) => (clone(&hasher), hasher, true),
+            // A custom builder can choose a different seed when cloned.
+            Self::Clone(hasher, clone) => (clone(&hasher), hasher, false),
         }
     }
 }
